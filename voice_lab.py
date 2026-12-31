@@ -29,6 +29,12 @@ from pathlib import Path
 
 MAX_UPLOAD = 25 * 1024 * 1024
 
+# Starter sentences for the two panels; descriptions, by contrast, are
+# deliberately blank - a borrowed voice description is how every take ends up
+# sounding like the same person.
+DESIGN_TEXT = "The morning fog drifted over the reservoir, and the city below was still asleep."
+SPEAK_TEXT = "Quick brown foxes jump over lazy dogs; six magpies watched the whole strange parade."
+
 
 class Lab:
     def __init__(self, args):
@@ -380,7 +386,7 @@ INDEX = """<!doctype html>
 
 <h2>describe a voice</h2>
 <textarea id="instructions" placeholder="pitch, age, texture, pace, mood\u2026"></textarea>
-<div class="row"><input type="text" id="design-text" placeholder="a sample line for the new voice\u2026"></div>
+<div class="row"><input type="text" id="design-text" value="@@design_text@@" placeholder="a sample line for the new voice\u2026"></div>
 <div class="row"><button id="gen" onclick="design()">design</button><span class="spin" id="gen-spin">synthesizing\u2026</span></div>
 
 <h2>or upload a clip</h2>
@@ -388,7 +394,7 @@ INDEX = """<!doctype html>
 <p class="note">transcribed locally (asr) so it can seed a clone; the transcript is editable in the table.</p>
 
 <h2>speak with the current voice</h2>
-<div class="row"><input type="text" id="speak-text" placeholder="anything \u2014 cloned from the take marked \u2018voice\u2019\u2026"></div>
+<div class="row"><input type="text" id="speak-text" value="@@speak_text@@" placeholder="anything \u2014 cloned from the take marked \u2018voice\u2019\u2026"></div>
 <div class="row"><button id="speak" onclick="speak()">speak</button><span class="spin" id="speak-spin">synthesizing\u2026</span></div>
 
 <h2>takes</h2>
@@ -506,7 +512,7 @@ async function post(url, body) {
 refresh();
 setInterval(refresh, 5000);
 </script>
-"""
+""".replace("@@design_text@@", DESIGN_TEXT).replace("@@speak_text@@", SPEAK_TEXT)
 
 
 class Handler(BaseHTTPRequestHandler):
