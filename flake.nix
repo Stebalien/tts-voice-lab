@@ -30,7 +30,26 @@
         };
     in
     {
-      packages = forSystems (system: { default = packageFor system; });
+      packages = forSystems (
+        system:
+        {
+          default = packageFor system;
+          tests =
+            let
+              pkgs = nixpkgs.legacyPackages.${system};
+            in
+            pkgs.runCommand "tts-voice-lab-tests"
+              {
+                nativeBuildInputs = [ pkgs.python3 ];
+                src = ./.;
+              }
+              ''
+                cd $src
+                PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile voice_lab.py
+                touch $out
+          '';
+        }
+      );
       apps = forSystems (
         system: {
           default = {

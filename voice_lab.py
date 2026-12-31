@@ -129,25 +129,56 @@ class Lab:
         )
         self.servers[name] = [proc, port]
 
+    def model_names(self):
+        """Served model id per role; llama-swap names in proxy mode, our own
+        --served-model-name in managed mode."""
+        if self.args.tts_url:
+            return {"design": self.args.design_model_name, "base": self.args.base_model_name}
+        return {"design": "design", "base": "base"}
+
     def server_ready(self, name):
+        """'ready' | 'loading' | 'idle' | 'dead' | None (role not configured).
+
+        llama-swap owns model lifetime in proxy mode (load on demand, ttl
+        unload), so 'idle' is normal, not an error; the managed servers should
+        always be up, so anything but ready is 'dead'."""
+        if self.args.tts_url:
+            try:
+                with urllib.request.urlopen(
+                    self.args.tts_url.rstrip("/") + "/running", timeout=5
+                ) as resp:
+                    running = json.load(resp).get("running", [])
+            except Exception:
+                return "dead"
+            want = self.model_names()[name]
+            for entry in running:
+                if entry.get("model") == want:
+                    return "ready" if entry.get("state") == "running" else "loading"
+            return "idle"
         entry = self.servers.get(name)
         if entry is None:
             return None  # not configured
-        proc, port = entry
+        proc, _ = entry
         if proc.poll() is not None:
-            return False
+            return "dead"
         try:
             with urllib.request.urlopen(
-                f"http://127.0.0.1:{port}/ready", timeout=2
+                f"http://127.0.0.1:{entry[1]}/ready", timeout=2
             ) as resp:
-                return resp.status == 200
+                return "ready" if resp.status == 200 else "loading"
         except Exception:
-            return False
+            return "loading"
 
     def speech(self, name, body):
-        _, port = self.servers[name]
+        if self.args.tts_url:
+            base = self.args.tts_url.rstrip("/")
+        else:
+            if name not in self.servers:
+                raise ValueError(f"no {name} server configured")
+            base = f"http://127.0.0.1:{self.servers[name][1]}"
+        body = dict(body, model=self.model_names()[name])
         req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/v1/audio/speech",
+            f"{base}/v1/audio/speech",
             data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -170,14 +201,23 @@ class Lab:
 
     def state(self):
         return {
-            "design": self.server_ready("design") if "design" in self.servers else None,
-            "base": self.server_ready("base") if "base" in self.servers else None,
+            "design": (
+                self.server_ready("design")
+                if (self.args.tts_url or "design" in self.servers)
+                else None
+            ),
+            "base": (
+                self.server_ready("base")
+                if (self.args.tts_url or "base" in self.servers)
+                else None
+            ),
             "takes": self.takes(),
             "best": self.best(),
             "presets": PRESET_VOICES,
             "design_text": DESIGN_TEXT,
             "clone_text": CLONE_TEXT,
             "workdir": str(self.work),
+            "backend": self.args.tts_url or "managed",
         }
 
     def do_design(self, payload):
@@ -187,7 +227,7 @@ class Lab:
             raise ValueError("instructions are required")
         status, body, _ = self.speech(
             "design",
-            {"model": "design", "instructions": instructions, "input": text},
+            {"instructions": instructions, "input": text},
         )
         if status != 200:
             raise RuntimeError(f"design server: {body[:400]!r}")
@@ -209,7 +249,6 @@ class Lab:
         if not reference_wav.exists():
             raise ValueError("mark a design take as the reference first (star it)")
         body = {
-            "model": "base",
             "input": text,
             "reference_audio": "data:audio/wav;base64,"
             + base64.b64encode(reference_wav.read_bytes()).decode(),
@@ -250,7 +289,7 @@ INDEX = """<!doctype html>
  button:disabled { opacity: .45; cursor: default; }
  .row { display: flex; gap: .6rem; align-items: center; margin: .5rem 0; }
  .dot { display: inline-block; width: .6rem; height: .6rem; border-radius: 50%; margin-right: .3rem; }
- .dot.ok { background: #3c6; } .dot.wait { background: #fa4; } .dot.dead { background: #e43; } .dot.off { background: #555; }
+ .dot.ok { background: #3c6; } .dot.wait { background: #fa4; } .dot.dead { background: #e43; } .dot.idle { background: #779; } .dot.off { background: #555; }
  table { width: 100%; border-collapse: collapse; margin-top: .6rem; }
  td, th { text-align: left; padding: .3rem .4rem; border-bottom: 1px solid #333; vertical-align: middle; font-size: .85rem; }
  .instr { color: #9c9; } audio { height: 2rem; width: 17rem; }
@@ -284,7 +323,7 @@ const $ = (id) => document.getElementById(id);
 
 async function refresh() {
   state = await (await fetch('/api/state')).json();
-  $('workdir').textContent = state.workdir;
+  $('workdir').textContent = state.workdir + ' \u00b7 ' + state.backend;
   $('refpath').textContent = state.workdir + '/reference.wav';
   setDot('d-dot', state.design); setDot('b-dot', state.base);
   if (!$('design-text').value) $('design-text').value = state.design_text;
@@ -296,8 +335,9 @@ async function refresh() {
   }
   renderTakes();
 }
-function setDot(id, ready) {
-  const el = $(id); el.className = 'dot ' + (ready === null ? 'off' : ready ? 'ok' : (el.classList.contains('ok') ? 'wait' : 'dead'));
+function setDot(id, s) {
+  const cls = { ready: 'ok', loading: 'wait', idle: 'idle', dead: 'dead' };
+  $(id).className = 'dot ' + (s === null ? 'off' : (cls[s] || 'dead'));
 }
 function usePreset() {
   const i = $('preset').value;
@@ -435,6 +475,14 @@ def main():
                     help="Qwen3-TTS VoiceDesign snapshot directory")
     ap.add_argument("--base-model", default=os.environ.get("VOICE_LAB_BASE_MODEL"),
                     help="Qwen3-TTS Base snapshot directory (optional)")
+    ap.add_argument("--tts-url", default=os.environ.get("VOICE_LAB_TTS_URL"),
+                    help="llama-swap base URL (e.g. http://localhost:8080); "
+                    "proxy mode: llama-swap starts models on demand and "
+                    "their ttl unloads them, the lab manages nothing")
+    ap.add_argument("--design-model-name", default=os.environ.get("VOICE_LAB_DESIGN_MODEL_NAME", "qwen3-tts-voicedesign"),
+                    help="served model id for voice design (proxy mode)")
+    ap.add_argument("--base-model-name", default=os.environ.get("VOICE_LAB_BASE_MODEL_NAME", "qwen3-tts"),
+                    help="served model id for clone verification (proxy mode)")
     ap.add_argument("--port", type=int, default=5940,
                     help="UI port; servers use port+1 (design) and port+2 (base)")
     ap.add_argument("--workdir", default=os.environ.get("VOICE_LAB_WORKDIR", default_work))
@@ -442,13 +490,14 @@ def main():
                     help="synthesize on the GPU instead of the NPU")
     args = ap.parse_args()
 
-    if not args.design_model:
-        ap.error("need --design-model (or $VOICE_LAB_DESIGN_MODEL)")
+    if not args.tts_url and not args.design_model:
+        ap.error("need --tts-url (proxy mode) or --design-model (managed mode)")
 
     lab = Lab(args)
-    lab.start_server("design", args.design_model, args.port + 1)
-    if args.base_model:
-        lab.start_server("base", args.base_model, args.port + 2)
+    if not args.tts_url:
+        lab.start_server("design", args.design_model, args.port + 1)
+        if args.base_model:
+            lab.start_server("base", args.base_model, args.port + 2)
 
     Handler.lab = lab
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)

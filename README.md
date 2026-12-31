@@ -22,6 +22,23 @@ server directly:
 gufo serve tts --model <Qwen3-TTS-Base> --voice narrator=reference.wav --voice-text narrator=reference.txt
 ```
 
+## Modes
+
+**Proxy mode** (recommended when a llama-swap is around): the lab owns no
+models. Requests go to llama-swap, which starts the two TTS variants on
+demand and `ttl`-unloads them when quiet. Clone references travel in each
+request (`reference_audio`), so no server ever needs restarting per voice.
+
+```sh
+VOICE_LAB_TTS_URL=http://localhost:8080 nix run .   # model ids:
+# design: $VOICE_LAB_DESIGN_MODEL_NAME (default qwen3-tts-voicedesign)
+# base:   $VOICE_LAB_BASE_MODEL_NAME   (default qwen3-tts)
+```
+
+**Managed mode** (dev boxes without llama-swap): the lab starts its own
+`gufo serve tts` processes (see Run below) and kills them on exit; it does
+*not* idle-manage them.
+
 ## Requirements
 
 - A `gufo` binary with the Qwen3-TTS extension (`serve tts`).

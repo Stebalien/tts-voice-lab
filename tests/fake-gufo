@@ -50,6 +50,7 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(WAV)
 
 
-# argv: serve tts --model M --served-model-name N --port P [--npu]
-port = int(sys.argv[sys.argv.index("--port") + 1])
-HTTPServer(("127.0.0.1", port), H).serve_forever()
+if __name__ == "__main__":
+    # argv: serve tts --model M --served-model-name N --port P [--npu]
+    port = int(sys.argv[sys.argv.index("--port") + 1])
+    HTTPServer(("127.0.0.1", port), H).serve_forever()

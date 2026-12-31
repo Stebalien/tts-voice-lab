@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Fake llama-swap for testing tts-voice-lab proxy mode.
+
+GET /running       -> design always running; base starts idle and "loads"
+                      after the first request (exercises idle -> loading -> ready)
+POST /v1/audio/speech -> records the model field, returns a tiny wav
+"""
+import json
+import os
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from importlib.machinery import SourceFileLoader
+
+fg = SourceFileLoader(
+    "fake_gufo", os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake-gufo")
+).load_module()  # reuse its WAV constant
+
+# keyed by served model id; everything starts unloaded (idle)
+STATE = {"qwen3-tts-voicedesign": None, "qwen3-tts": None}
+RECEIVED = os.environ.get("FAKE_SWAP_LOG", "/tmp/fake-swap-requests.jsonl")
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        if self.path == "/running":
+            body = json.dumps(
+                {
+                    "running": [
+                        {"model": m, "state": s}
+                        for m, s in STATE.items()
+                        if s is not None
+                    ]
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_POST(self):
+        payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        if self.path == "/v1/audio/speech":
+            model = payload.get("model")
+            with open(RECEIVED, "a") as f:
+                logged = {k: v for k, v in payload.items() if k != "reference_audio"}
+                logged["has_reference_audio"] = str(
+                    payload.get("reference_audio", "")
+                )[:24]
+                f.write(json.dumps(logged) + "\n")
+            STATE[model] = "running"
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(len(fg.WAV)))
+            self.end_headers()
+            self.wfile.write(fg.WAV)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+HTTPServer(("127.0.0.1", 5999), H).serve_forever()
