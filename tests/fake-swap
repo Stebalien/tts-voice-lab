@@ -16,7 +16,7 @@ fg = SourceFileLoader(
 ).load_module()  # reuse its WAV constant
 
 # keyed by served model id; everything starts unloaded (idle)
-STATE = {"qwen3-tts-voicedesign": None, "qwen3-tts": None}
+STATE = {"qwen3-tts-voicedesign": None, "qwen3-tts-base": None}
 RECEIVED = os.environ.get("FAKE_SWAP_LOG", "/tmp/fake-swap-requests.jsonl")
 
 

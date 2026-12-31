@@ -481,7 +481,7 @@ def main():
                     "their ttl unloads them, the lab manages nothing")
     ap.add_argument("--design-model-name", default=os.environ.get("VOICE_LAB_DESIGN_MODEL_NAME", "qwen3-tts-voicedesign"),
                     help="served model id for voice design (proxy mode)")
-    ap.add_argument("--base-model-name", default=os.environ.get("VOICE_LAB_BASE_MODEL_NAME", "qwen3-tts"),
+    ap.add_argument("--base-model-name", default=os.environ.get("VOICE_LAB_BASE_MODEL_NAME", "qwen3-tts-base"),
                     help="served model id for clone verification (proxy mode)")
     ap.add_argument("--port", type=int, default=5940,
                     help="UI port; servers use port+1 (design) and port+2 (base)")

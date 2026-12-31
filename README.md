@@ -32,7 +32,7 @@ request (`reference_audio`), so no server ever needs restarting per voice.
 ```sh
 VOICE_LAB_TTS_URL=http://localhost:8080 nix run .   # model ids:
 # design: $VOICE_LAB_DESIGN_MODEL_NAME (default qwen3-tts-voicedesign)
-# base:   $VOICE_LAB_BASE_MODEL_NAME   (default qwen3-tts)
+# base:   $VOICE_LAB_BASE_MODEL_NAME   (default qwen3-tts-base)
 ```
 
 **Managed mode** (dev boxes without llama-swap): the lab starts its own
