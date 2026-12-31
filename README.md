@@ -1,26 +1,22 @@
 # tts-voice-lab
 
 Design a [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) voice in your
-browser, then verify it as a clone — all served locally by
+browser — or clone one from a clip — all served locally by
 [gufo](https://github.com/gufo-org/gufo), so synthesis can run on the NPU
 while you iterate.
 
-The loop:
+One concept: **the current voice**. Two ways to produce takes:
 
-1. **Design.** Type (or pick) a voice description, speak a sentence. Each
-   render is kept as a *take* with its exact instructions and text.
-2. **Star** the take you like. Its audio + exact transcript become
-   `reference.wav` / `reference.txt` in the work dir — an ideal clone
-   reference, since the transcript matches by construction.
-3. **Verify the clone.** The Base variant re-speaks new text from that
-   reference, so you hear the *voice*, not the *recording*.
+- **Describe.** Write a voice description, speak a sample line. Each render
+  is kept as a *take* with its exact instructions and text.
+- **Upload a clip.** Any wav becomes a take; its words are transcribed
+  locally (qwen3-asr through llama-swap) into the clone transcript, and you
+  can correct the transcription in the table (✎).
 
-When you're happy, `reference.wav` + `reference.txt` feed a production
-server directly:
-
-```sh
-gufo serve tts --model <Qwen3-TTS-Base> --voice narrator=reference.wav --voice-text narrator=reference.txt
-```
+Click **use** on any take to make it the current voice: its audio +
+transcript become `reference.wav` / `reference.txt` in the work dir. The
+**speak** panel then re-voices anything you type through the Base variant —
+you hear the *voice*, not the *recording*.
 
 ## Modes
 
@@ -33,7 +29,11 @@ request (`reference_audio`), so no server ever needs restarting per voice.
 VOICE_LAB_TTS_URL=http://localhost:8080 nix run .   # model ids:
 # design: $VOICE_LAB_DESIGN_MODEL_NAME (default qwen3-tts-voicedesign)
 # base:   $VOICE_LAB_BASE_MODEL_NAME   (default qwen3-tts-base)
+# asr:    $VOICE_LAB_ASR_MODEL_NAME    (default qwen3-asr; clip uploads)
 ```
+
+Transcribing uploads needs the ASR model in proxy mode; in managed mode an
+upload still works if you supply the transcript (✎) yourself.
 
 **Managed mode** (dev boxes without llama-swap): the lab starts its own
 `gufo serve tts` processes (see Run below) and kills them on exit; it does
@@ -69,12 +69,12 @@ Flags: `--gufo`, `--design-model`, `--base-model`, `--port`, `--workdir`,
 
 ```
 ~/.local/state/tts-voice-lab/
-  takes/<id>.wav + <id>.json   every design/clone take with metadata
-  reference.wav + .txt         the starred take, ready for --voice / reference_audio
-  design.log / base.log        gufo server logs
+  takes/<id>.wav + <id>.json   every design / sample / speak take with metadata
+  reference.wav + .txt         the take marked "voice", ready for reference_audio
+  design.log / base.log        gufo server logs (managed mode)
 ```
 
 Design notes: references should stay short (~5–20 s); gufo's speaker encoder
 window is 250 frames and longer references are unqualified. Cloning from
-synthetic audio is fine for timbre; verify on *different* text than the
-reference (the UI uses a different default sentence for exactly this).
+synthetic audio is fine for timbre; check the voice on *different* text than
+the reference — the speak panel exists for exactly that.

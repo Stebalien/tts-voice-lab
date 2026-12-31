@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""tts-voice-lab: design a Qwen3-TTS voice in your browser, verify the clone.
+"""tts-voice-lab: design or import a Qwen3-TTS voice in your browser.
 
-Runs two gufo TTS servers (VoiceDesign for iterating on voice descriptions,
-Base for cloning the take you liked) and a tiny stdlib web UI that manages
-takes, the "best" reference, and clone verification.
+One concept: the current voice. Produce takes by describing a voice
+(VoiceDesign) or uploading a clip (transcribed locally with qwen3-asr),
+click "use" on any take to make it the voice, and the speak panel clones
+whatever you type with it.
 
 Synthesis goes through gufo's OpenAI-compatible /v1/audio/speech, so the
-models can sit on the NPU while you play. The winning take lands in the work
-directory as reference.wav + reference.txt, ready for `--voice NAME=...`
-server flags or a `reference_audio` request.
+models can sit on the NPU while you play. The chosen voice lands in the work
+directory as reference.wav + reference.txt, ready for a `reference_audio`
+request.
 """
 
 import argparse
@@ -26,17 +27,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-DESIGN_TEXT = "The morning fog drifted over the reservoir, and the city below was still asleep."
-CLONE_TEXT = "Quick brown foxes jump over lazy dogs; six magpies watched the whole strange parade."
-
-PRESET_VOICES = [
-    "A calm, warm female narrator reading at an even, unhurried pace.",
-    "A low, gravelly male voice, dry and deadpan, like a late-night radio host.",
-    "A bright, friendly female voice with a slight smile, speaking clearly at a moderate pace.",
-    "A measured, authoritative male voice, mid-thirties, precise consonants, minimal inflection.",
-    "A soft, breathy young voice, gentle and quiet, close to the microphone.",
-    "A mature female voice, kind and a little wry, with natural conversational rhythm.",
-]
+MAX_UPLOAD = 25 * 1024 * 1024
 
 
 class Lab:
@@ -95,13 +86,14 @@ class Lab:
         take = self.load_take(tid)
         if take is None:
             raise ValueError("no such take")
-        if take.get("kind") != "design":
-            raise ValueError("only design takes can become the reference")
+        if take.get("kind") not in ("design", "sample"):
+            raise ValueError("only design takes and uploaded samples can become the voice")
         (self.work / "best.json").write_text(json.dumps({"id": tid}))
         reference_wav = self.work / "reference.wav"
         reference_wav.write_bytes(self.take_path(tid).read_bytes())
-        # The transcript is exact by construction: it is the text this take
-        # was asked to speak, which is what a clone needs beside its audio.
+        # For design takes the transcript is exact by construction (it is the
+        # text the take was asked to speak); for samples it is the ASR pass,
+        # which the UI lets you correct.
         (self.work / "reference.txt").write_text(take["text"])
         return take
 
@@ -133,8 +125,12 @@ class Lab:
         """Served model id per role; llama-swap names in proxy mode, our own
         --served-model-name in managed mode."""
         if self.args.tts_url:
-            return {"design": self.args.design_model_name, "base": self.args.base_model_name}
-        return {"design": "design", "base": "base"}
+            return {
+                "design": self.args.design_model_name,
+                "base": self.args.base_model_name,
+                "asr": self.args.asr_model_name,
+            }
+        return {"design": "design", "base": "base", "asr": None}
 
     def server_ready(self, name):
         """'ready' | 'loading' | 'idle' | 'dead' | None (role not configured).
@@ -189,6 +185,39 @@ class Lab:
         except urllib.error.HTTPError as e:
             return e.code, e.read(), e.headers.get("Content-Type", "application/json")
 
+    def transcribe(self, wav):
+        """Local ASR through llama-swap's OpenAI-compatible transcriptions
+        endpoint (multipart form, like whisper.cpp's)."""
+        if not self.args.tts_url:
+            raise ValueError("transcribing a sample needs proxy mode (--tts-url)")
+        boundary = "----voicelab" + uuid.uuid4().hex
+        parts = [
+            (
+                f"--{boundary}\r\n"
+                'Content-Disposition: form-data; name="model"\r\n\r\n'
+                f"{self.model_names()['asr']}\r\n"
+            ).encode()
+        ]
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                'Content-Disposition: form-data; name="file"; '
+                'filename="sample.wav"\r\n'
+                "Content-Type: audio/wav\r\n\r\n"
+            ).encode()
+            + wav
+            + b"\r\n"
+        )
+        parts.append(f"--{boundary}--\r\n".encode())
+        req = urllib.request.Request(
+            self.args.tts_url.rstrip("/") + "/v1/audio/transcriptions",
+            data=b"".join(parts),
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            return json.load(resp).get("text", "").strip()
+
     def stop_servers(self):
         for name, (proc, _) in self.servers.items():
             if proc.poll() is None:
@@ -211,20 +240,20 @@ class Lab:
                 if (self.args.tts_url or "base" in self.servers)
                 else None
             ),
+            "asr": self.server_ready("asr") if self.args.tts_url else None,
             "takes": self.takes(),
             "best": self.best(),
-            "presets": PRESET_VOICES,
-            "design_text": DESIGN_TEXT,
-            "clone_text": CLONE_TEXT,
             "workdir": str(self.work),
             "backend": self.args.tts_url or "managed",
         }
 
     def do_design(self, payload):
         instructions = (payload.get("instructions") or "").strip()
-        text = (payload.get("text") or DESIGN_TEXT).strip()
+        text = (payload.get("text") or "").strip()
         if not instructions:
-            raise ValueError("instructions are required")
+            raise ValueError("describe the voice first")
+        if not text:
+            raise ValueError("give the new voice a sample line")
         status, body, _ = self.speech(
             "design",
             {"instructions": instructions, "input": text},
@@ -242,12 +271,54 @@ class Lab:
             body,
         )
 
+    def do_import(self, payload):
+        audio = payload.get("audio") or ""
+        if not audio.startswith("data:audio/"):
+            raise ValueError("audio must be a data: URI")
+        wav = base64.b64decode(audio.split(",", 1)[1])
+        if not 0 < len(wav) <= MAX_UPLOAD:
+            raise ValueError(f"clip must be a nonempty wav under {MAX_UPLOAD} bytes")
+        text = (payload.get("text") or "").strip()
+        warning = None
+        if not text:
+            try:
+                text = self.transcribe(wav)
+            except Exception as e:
+                # Keep the clip; a wrong or empty transcript is fixable in
+                # the UI, losing the upload is not.
+                warning = f"transcription failed: {e}"
+        meta = self.save_take(
+            {
+                "id": time.strftime("%H%M%S-") + uuid.uuid4().hex[:6],
+                "kind": "sample",
+                "text": text,
+                "source": payload.get("name") or "upload",
+                "ts": time.time(),
+            },
+            wav,
+        )
+        self.set_best(meta["id"])
+        return {"take": meta, "warning": warning}
+
+    def do_patch(self, payload):
+        tid = payload["id"]
+        take = self.load_take(tid)
+        if take is None:
+            raise ValueError("no such take")
+        take["text"] = (payload.get("text") or "").strip()
+        self.take_meta_path(tid).write_text(json.dumps(take, indent=1))
+        if self.best() == tid:
+            (self.work / "reference.txt").write_text(take["text"])
+        return take
+
     def do_clone(self, payload):
-        text = (payload.get("text") or CLONE_TEXT).strip()
+        text = (payload.get("text") or "").strip()
+        if not text:
+            raise ValueError("nothing to say")
         reference_wav = self.work / "reference.wav"
         reference_txt = self.work / "reference.txt"
         if not reference_wav.exists():
-            raise ValueError("mark a design take as the reference first (star it)")
+            raise ValueError("no voice yet: design one or upload a sample, then use it")
         body = {
             "input": text,
             "reference_audio": "data:audio/wav;base64,"
@@ -269,7 +340,11 @@ class Lab:
 
     def delete_take(self, tid):
         if self.best() == tid:
-            raise ValueError("unstar it first")
+            # Deleting the current voice clears it rather than leaving a
+            # dangling reference the UI would keep cloning from.
+            (self.work / "best.json").unlink(missing_ok=True)
+            (self.work / "reference.wav").unlink(missing_ok=True)
+            (self.work / "reference.txt").unlink(missing_ok=True)
         self.take_path(tid).unlink(missing_ok=True)
         self.take_meta_path(tid).unlink(missing_ok=True)
 
@@ -282,8 +357,8 @@ INDEX = """<!doctype html>
 <style>
  body { font: 15px/1.45 system-ui; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; color: #ddd; background: #191919; }
  h1 { font-size: 1.3rem; } h2 { font-size: 1.05rem; margin-top: 1.6rem; }
- textarea, input[type=text], select { width: 100%; box-sizing: border-box; background: #222; color: #eee; border: 1px solid #444; border-radius: 4px; padding: .45rem; font: inherit; }
- textarea { height: 4.2rem; }
+ textarea, input[type=text] { width: 100%; box-sizing: border-box; background: #222; color: #eee; border: 1px solid #444; border-radius: 4px; padding: .45rem; font: inherit; }
+ textarea { height: 3.6rem; }
  button { background: #3c6; color: #08130c; border: 0; border-radius: 4px; padding: .45rem .9rem; font: inherit; font-weight: 600; cursor: pointer; }
  button.minor { background: #333; color: #ccc; font-weight: 400; }
  button:disabled { opacity: .45; cursor: default; }
@@ -291,93 +366,134 @@ INDEX = """<!doctype html>
  .dot { display: inline-block; width: .6rem; height: .6rem; border-radius: 50%; margin-right: .3rem; }
  .dot.ok { background: #3c6; } .dot.wait { background: #fa4; } .dot.dead { background: #e43; } .dot.idle { background: #779; } .dot.off { background: #555; }
  table { width: 100%; border-collapse: collapse; margin-top: .6rem; }
- td, th { text-align: left; padding: .3rem .4rem; border-bottom: 1px solid #333; vertical-align: middle; font-size: .85rem; }
- .instr { color: #9c9; } audio { height: 2rem; width: 17rem; }
+ td, th { text-align: left; padding: .35rem .4rem; border-bottom: 1px solid #333; vertical-align: middle; font-size: .85rem; }
+ tr.voice td { background: #20281f; }
+ .instr { color: #9c9; }
  .note { color: #888; font-size: .82rem; }
- .spin { display: none; } .spin.on { display: inline; }
+ .tag { font-size: .68rem; border: 1px solid #3c6; color: #3c6; border-radius: 3px; padding: 0 .35rem; white-space: nowrap; }
+ .spin { color: #888; font-size: .85rem; display: none; } .spin.on { display: inline; }
 </style>
 <h1>voice lab</h1>
 <div><span class="dot" id="d-dot"></span>design&nbsp;
-<span class="dot" id="b-dot"></span>base-clone &nbsp;<span class="note" id="workdir"></span></div>
+<span class="dot" id="b-dot"></span>clone&nbsp;
+<span class="dot" id="a-dot"></span>asr &nbsp;<span class="note" id="workdir"></span></div>
 
-<h2>1. design a voice</h2>
-<select id="preset" onchange="usePreset()"></select>
-<div class="row" style="margin-top:.5rem"><textarea id="instructions" placeholder="describe the voice…"></textarea></div>
-<div class="row"><input type="text" id="design-text"></div>
-<div class="row"><button id="gen" onclick="design()">&#9654; speak it</button><span class="spin" id="gen-spin">synthesizing…</span></div>
-<audio id="preview" controls></audio>
+<h2>describe a voice</h2>
+<textarea id="instructions" placeholder="pitch, age, texture, pace, mood\u2026"></textarea>
+<div class="row"><input type="text" id="design-text" placeholder="a sample line for the new voice\u2026"></div>
+<div class="row"><button id="gen" onclick="design()">design</button><span class="spin" id="gen-spin">synthesizing\u2026</span></div>
 
-<h2>2. verify the clone</h2>
-<div class="row"><input type="text" id="clone-text"></div>
-<div class="row"><button id="ver" onclick="clone()" class="minor">&#129535; verify clone</button><span class="spin" id="ver-spin">synthesizing…</span></div>
-<audio id="clone-preview" controls></audio>
-<p class="note">star a design take to make it the clone reference; the transcript is exact by construction.
-The reference lives at <span id="refpath"></span>.</p>
+<h2>or upload a clip</h2>
+<div class="row"><input type="file" id="sample" accept="audio/*" onchange="importSample()"><span class="spin" id="imp-spin">transcribing\u2026</span></div>
+<p class="note">transcribed locally (asr) so it can seed a clone; the transcript is editable in the table.</p>
+
+<h2>speak with the current voice</h2>
+<div class="row"><input type="text" id="speak-text" placeholder="anything \u2014 cloned from the take marked \u2018voice\u2019\u2026"></div>
+<div class="row"><button id="speak" onclick="speak()">speak</button><span class="spin" id="speak-spin">synthesizing\u2026</span></div>
 
 <h2>takes</h2>
 <table id="takes"></table>
 
 <script>
 let state = null;
+let player = null, playingBtn = null;
 const $ = (id) => document.getElementById(id);
+
+function play(btn, src) {
+  const resume = playingBtn === btn && player && player.paused;
+  stopPlayer();
+  if (resume) { player.play(); playingBtn = btn; btn.textContent = '\\u25a0'; return; }
+  player = new Audio(src);
+  playingBtn = btn;
+  btn.textContent = '\\u25a0';
+  player.onended = stopPlayer;
+  player.play().catch(stopPlayer);
+}
+function stopPlayer() {
+  if (player) { player.pause(); if (playingBtn) playingBtn.textContent = '\\u25b6'; }
+}
 
 async function refresh() {
   state = await (await fetch('/api/state')).json();
-  $('workdir').textContent = state.workdir + ' \u00b7 ' + state.backend;
-  $('refpath').textContent = state.workdir + '/reference.wav';
-  setDot('d-dot', state.design); setDot('b-dot', state.base);
-  if (!$('design-text').value) $('design-text').value = state.design_text;
-  if (!$('clone-text').value) $('clone-text').value = state.clone_text;
-  const sel = $('preset');
-  if (sel.options.length === 0) {
-    sel.add(new Option('(write your own)', ''));
-    state.presets.forEach((p, i) => sel.add(new Option(p, i)));
-  }
+  $('workdir').textContent = state.workdir + ' \\u00b7 ' + state.backend;
+  setDot('d-dot', state.design); setDot('b-dot', state.base); setDot('a-dot', state.asr);
+  $('speak').disabled = !state.best;
   renderTakes();
 }
 function setDot(id, s) {
   const cls = { ready: 'ok', loading: 'wait', idle: 'idle', dead: 'dead' };
-  $(id).className = 'dot ' + (s === null ? 'off' : (cls[s] || 'dead'));
+  $(id).className = 'dot ' + (s === null || s === undefined ? 'off' : (cls[s] || 'dead'));
 }
-function usePreset() {
-  const i = $('preset').value;
-  if (i !== '') $('instructions').value = state.presets[+i];
+async function run(btnId, spinId, fn) {
+  $(spinId).classList.add('on'); $(btnId).disabled = true;
+  try { await fn(); } catch (e) { alert(e.message); }
+  $(spinId).classList.remove('on'); $(btnId).disabled = false;
+  refresh();
 }
-async function design() {
-  $('gen-spin').classList.add('on'); $('gen').disabled = true;
-  try {
+function design() {
+  return run('gen', 'gen-spin', async () => {
     const r = await post('/api/design', {instructions: $('instructions').value, text: $('design-text').value});
-    $('preview').src = '/takes/' + r.id + '.wav?' + Date.now();
-    $('preview').play().catch(()=>{});
-  } catch (e) { alert(e.message); }
-  $('gen-spin').classList.remove('on'); $('gen').disabled = false;
-  refresh();
+    autoPlay(r.id);
+  });
 }
-async function clone() {
-  $('ver-spin').classList.add('on'); $('ver').disabled = true;
-  try {
-    const r = await post('/api/clone', {text: $('clone-text').value});
-    $('clone-preview').src = '/takes/' + r.id + '.wav?' + Date.now();
-    $('clone-preview').play().catch(()=>{});
-  } catch (e) { alert(e.message); }
-  $('ver-spin').classList.remove('on'); $('ver').disabled = false;
-  refresh();
+function importSample() {
+  const f = $('sample').files[0];
+  if (!f) return;
+  return run('sample', 'imp-spin', async () => {
+    const audio = await new Promise((res, rej) => {
+      const r = new FileReader();
+      r.onload = () => res(r.result);
+      r.onerror = rej;
+      r.readAsDataURL(f);
+    });
+    const r = await post('/api/import', {name: f.name, audio});
+    if (r.warning) alert(r.warning);
+    autoPlay(r.take.id);
+  }).finally(() => { $('sample').value = ''; });
 }
-async function star(id) { await post('/api/best', {id}); refresh(); }
+function speak() {
+  return run('speak', 'speak-spin', async () => {
+    const r = await post('/api/clone', {text: $('speak-text').value});
+    autoPlay(r.id);
+  });
+}
+let pending = null;
+function autoPlay(id) { pending = id; }
+async function use(id) { await post('/api/best', {id}); refresh(); }
 async function del(id) { await post('/api/delete', {id}); refresh(); }
+async function fix(id) {
+  const k = state.takes.find(x => x.id === id) || {};
+  const text = prompt('transcript (what the clip actually says):', k.text || '');
+  if (text === null) return;
+  await post('/api/patch', {id, text}); refresh();
+}
 function renderTakes() {
   const t = $('takes');
-  t.innerHTML = '<tr><th></th><th>kind</th><th>voice / text</th><th></th></tr>';
+  t.innerHTML = '<tr><th></th><th></th><th></th><th></th></tr>';
   for (const k of state.takes) {
     const tr = document.createElement('tr');
+    if (k.id === state.best) tr.className = 'voice';
     const label = k.kind === 'design'
       ? '<span class="instr">' + esc(k.instructions) + '</span><br><span class="note">' + esc(k.text) + '</span>'
-      : '<span class="note">clone check: ' + esc(k.text) + '</span>';
-    tr.innerHTML = '<td>' + (k.id === state.best ? '&#9733;' : '&nbsp;') + '</td><td>' + k.kind + '</td><td>' + label + '</td>'
-      + '<td><audio controls preload="none" src="/takes/' + k.id + '.wav"></audio></td>'
-      + '<td>' + (k.kind === 'design' ? '<button class="minor" onclick="star(\\'' + k.id + '\\')">use as reference</button> ' : '')
-      + '<button class="minor" onclick="del(\\'' + k.id + '\\')">&#10005;</button></td>';
+      : k.kind === 'sample'
+        ? '<span class="tag">clip</span> ' + esc(k.source || '') + '<br><span class="note">' + esc(k.text) + '</span>'
+        : '<span class="note">\\u2192 ' + esc(k.text) + '</span>';
+    const canUse = k.kind === 'design' || k.kind === 'sample';
+    tr.innerHTML =
+      '<td><button class="minor" data-id="' + k.id + '" onclick="play(this, \\'/takes/' + k.id + '.wav\\')">\\u25b6</button></td>'
+      + '<td>' + (k.id === state.best ? '<span class="tag">voice</span>' : '') + '</td>'
+      + '<td>' + label + '</td>'
+      + '<td style="white-space:nowrap">'
+      + (canUse && k.id !== state.best ? '<button class="minor" onclick="use(\\'' + k.id + '\\')">use</button> ' : '')
+      + (k.kind === 'sample' ? '<button class="minor" title="fix transcript" onclick="fix(\\'' + k.id + '\\')">\\u270e</button> ' : '')
+      + '<button class="minor" onclick="del(\\'' + k.id + '\\')">\\u2715</button></td>';
     t.append(tr);
+  }
+  if (pending) {
+    const id = pending;
+    pending = null;
+    const btn = t.querySelector('button[data-id="' + id + '"]');
+    if (btn) play(btn, '/takes/' + id + '.wav');
   }
 }
 function esc(s) { return (s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;'); }
@@ -448,6 +564,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(lab.do_design(payload))
             elif self.path == "/api/clone":
                 self._json(lab.do_clone(payload))
+            elif self.path == "/api/import":
+                self._json(lab.do_import(payload))
+            elif self.path == "/api/patch":
+                self._json(lab.do_patch(payload))
             elif self.path == "/api/best":
                 lab.set_best(payload["id"])
                 self._json({"ok": True})
@@ -482,7 +602,9 @@ def main():
     ap.add_argument("--design-model-name", default=os.environ.get("VOICE_LAB_DESIGN_MODEL_NAME", "qwen3-tts-voicedesign"),
                     help="served model id for voice design (proxy mode)")
     ap.add_argument("--base-model-name", default=os.environ.get("VOICE_LAB_BASE_MODEL_NAME", "qwen3-tts-base"),
-                    help="served model id for clone verification (proxy mode)")
+                    help="served model id for cloning (proxy mode)")
+    ap.add_argument("--asr-model-name", default=os.environ.get("VOICE_LAB_ASR_MODEL_NAME", "qwen3-asr"),
+                    help="served model id for transcribing uploaded clips (proxy mode)")
     ap.add_argument("--port", type=int, default=5940,
                     help="UI port; servers use port+1 (design) and port+2 (base)")
     ap.add_argument("--workdir", default=os.environ.get("VOICE_LAB_WORKDIR", default_work))

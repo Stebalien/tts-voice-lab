@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Fake llama-swap for testing tts-voice-lab proxy mode.
 
-GET /running       -> design always running; base starts idle and "loads"
-                      after the first request (exercises idle -> loading -> ready)
+GET /running          -> models start idle and "load" after first request
+                        (exercises idle -> loading -> ready)
 POST /v1/audio/speech -> records the model field, returns a tiny wav
+POST /v1/audio/transcriptions -> records the multipart body size, returns text
 """
 import json
 import os
@@ -16,7 +17,7 @@ fg = SourceFileLoader(
 ).load_module()  # reuse its WAV constant
 
 # keyed by served model id; everything starts unloaded (idle)
-STATE = {"qwen3-tts-voicedesign": None, "qwen3-tts-base": None}
+STATE = {"qwen3-tts-voicedesign": None, "qwen3-tts-base": None, "qwen3-asr": None}
 RECEIVED = os.environ.get("FAKE_SWAP_LOG", "/tmp/fake-swap-requests.jsonl")
 
 
@@ -45,8 +46,9 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
-        payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        length = int(self.headers.get("Content-Length", 0))
         if self.path == "/v1/audio/speech":
+            payload = json.loads(self.rfile.read(length))
             model = payload.get("model")
             with open(RECEIVED, "a") as f:
                 logged = {k: v for k, v in payload.items() if k != "reference_audio"}
@@ -60,6 +62,22 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(fg.WAV)))
             self.end_headers()
             self.wfile.write(fg.WAV)
+        elif self.path == "/v1/audio/transcriptions":
+            raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            STATE["qwen3-asr"] = "running"
+            with open(RECEIVED, "a") as f:
+                f.write(json.dumps({
+                    "transcriptions": True,
+                    "bytes": len(raw),
+                    "multipart": "multipart/form-data" in self.headers.get("Content-Type", ""),
+                    "has_wav": b"audio/wav" in raw,
+                }) + "\n")
+            body = json.dumps({"text": "a sample clip says hello world"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         else:
             self.send_response(404)
             self.end_headers()
