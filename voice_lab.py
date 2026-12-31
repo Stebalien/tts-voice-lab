@@ -382,7 +382,8 @@ INDEX = """<!doctype html>
 <h1>voice lab</h1>
 <div><span class="dot" id="d-dot"></span>design&nbsp;
 <span class="dot" id="b-dot"></span>clone&nbsp;
-<span class="dot" id="a-dot"></span>asr &nbsp;<span class="note" id="workdir"></span></div>
+<span class="dot" id="a-dot"></span>asr &nbsp;<span class="note" id="workdir"></span>
+<button class="minor" id="stop" onclick="stopAll()" style="visibility:hidden; float:right">&#9632; stop</button></div>
 
 <h2>describe a voice</h2>
 <textarea id="instructions" placeholder="pitch, age, texture, pace, mood\u2026"></textarea>
@@ -402,22 +403,33 @@ INDEX = """<!doctype html>
 
 <script>
 let state = null;
-let player = null, playingBtn = null;
+let player = null, playingId = null;
 const $ = (id) => document.getElementById(id);
 
-function play(btn, src) {
-  const resume = playingBtn === btn && player && player.paused;
-  stopPlayer();
-  if (resume) { player.play(); playingBtn = btn; btn.textContent = '\\u25a0'; return; }
-  player = new Audio(src);
-  playingBtn = btn;
-  btn.textContent = '\\u25a0';
-  player.onended = stopPlayer;
-  player.play().catch(stopPlayer);
+// playback is tracked by take id, not button element: the 5s refresh rebuilds
+// the takes table and must not orphan a playing clip without a stop control
+function play(btn, id) {
+  if (player && playingId === id) {
+    if (player.paused) player.play(); else player.pause();
+    return;
+  }
+  if (player) player.pause();
+  player = new Audio('/takes/' + id + '.wav');
+  playingId = id;
+  player.onended = () => { playingId = null; paint(); };
+  player.play().catch(() => { playingId = null; });
+  paint();
 }
-function stopPlayer() {
-  if (player) { player.pause(); if (playingBtn) playingBtn.textContent = '\\u25b6'; }
+function stopAll() { if (player && !player.paused) player.pause(); }
+function paint() {
+  const live = player && playingId && !player.paused;
+  document.querySelectorAll('#takes button[data-id]').forEach(b =>
+    b.textContent = (live && b.dataset.id === playingId) ? '\\u25a0' : '\\u25b6';
+  $('stop').style.visibility = live ? 'visible' : 'hidden';
 }
+document.addEventListener('keydown', e => { if (e.key === 'Escape') stopAll(); });
+window.addEventListener('play', paint, true);
+window.addEventListener('pause', paint, true);
 
 async function refresh() {
   state = await (await fetch('/api/state')).json();
@@ -486,7 +498,7 @@ function renderTakes() {
         : '<span class="note">\\u2192 ' + esc(k.text) + '</span>';
     const canUse = k.kind === 'design' || k.kind === 'sample';
     tr.innerHTML =
-      '<td><button class="minor" data-id="' + k.id + '" onclick="play(this, \\'/takes/' + k.id + '.wav\\')">\\u25b6</button></td>'
+      '<td><button class="minor" data-id="' + k.id + '" onclick="play(this, \\'' + k.id + '\\')">\\u25b6</button></td>'
       + '<td>' + (k.id === state.best ? '<span class="tag">voice</span>' : '') + '</td>'
       + '<td>' + label + '</td>'
       + '<td style="white-space:nowrap">'
@@ -499,7 +511,9 @@ function renderTakes() {
     const id = pending;
     pending = null;
     const btn = t.querySelector('button[data-id="' + id + '"]');
-    if (btn) play(btn, '/takes/' + id + '.wav');
+    if (btn) play(btn, id);
+  } else {
+    paint();
   }
 }
 function esc(s) { return (s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;'); }
