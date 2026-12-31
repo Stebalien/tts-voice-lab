@@ -424,7 +424,7 @@ function stopAll() { if (player && !player.paused) player.pause(); }
 function paint() {
   const live = player && playingId && !player.paused;
   document.querySelectorAll('#takes button[data-id]').forEach(b =>
-    b.textContent = (live && b.dataset.id === playingId) ? '\\u25a0' : '\\u25b6';
+    b.textContent = (live && b.dataset.id === playingId) ? '\\u25a0' : '\\u25b6');
   $('stop').style.visibility = live ? 'visible' : 'hidden';
 }
 document.addEventListener('keydown', e => { if (e.key === 'Escape') stopAll(); });

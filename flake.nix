@@ -40,12 +40,16 @@
             in
             pkgs.runCommand "tts-voice-lab-tests"
               {
-                nativeBuildInputs = [ pkgs.python3 ];
+                nativeBuildInputs = [ pkgs.python3 pkgs.nodejs ];
                 src = ./.;
               }
               ''
                 cd $src
                 PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile voice_lab.py
+                # the embedded page is one syntax error away from a wall of dead
+                # buttons; let node parse it before we call it a day
+                python3 -c "import re,voice_lab; open('$TMPDIR/index.js','w').write(re.search(r'<script>(.*)</script>', voice_lab.INDEX, re.S).group(1))"
+                node --check $TMPDIR/index.js
                 touch $out
           '';
         }
